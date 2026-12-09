@@ -5,7 +5,7 @@
 *.xml
 *.html
 *.log
-!htu.txt
+!how-to-use.txt
 !requirements*.txt
 !tests/fixtures/*.xml
 
