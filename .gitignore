@@ -1,0 +1,27 @@
+# --- Scan output: contains real network data (IPs, MACs, hostnames, findings). Never commit. ---
+*.txt
+*.csv
+*.json
+*.xml
+*.html
+*.log
+!htu.txt
+!requirements*.txt
+!tests/fixtures/*.xml
+
+# Backups / editor leftovers
+*.orig
+*.rej
+*.bak
+*~
+*.swp
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
