@@ -33,6 +33,45 @@ MAC addresses and OS detection.
 
 ---
 
+## Cheat sheet — which command do I run?
+
+Pick the row that matches what you want. Copy the command as-is.
+
+| I want to… | Command |
+|------------|---------|
+| **See what's on my network** (fast, no security check) | `sudo python3 netscan.py` |
+| **Audit my network** (ports, services, OS, findings) | `sudo python3 netscan.py --full` |
+| **Thorough audit** — also reach IoT, Redis, databases | `sudo python3 netscan.py --full --top 1000` |
+| **Audit one device**, every TCP port | `sudo python3 netscan.py 192.168.1.50 --full --ports 1-65535` |
+| **Save a report** to keep or share | `sudo python3 netscan.py --full --out report.txt --csv report.csv` |
+| **Also list known CVEs** (sends versions to vulners.com) | `sudo python3 netscan.py --full --top 1000 --cve` |
+| **Also test web default logins** (admin/admin on web UIs) | `sudo python3 netscan.py --full --check-defaults` |
+| **Also test SSH/FTP/DB default logins** ⚠️ intrusive | `sudo python3 netscan.py --full --check-defaults-all` |
+| 🔭 **The fullest scan possible** (slow + intrusive) | `sudo python3 netscan.py --full --ports 1-65535 --cve --check-defaults-all` |
+| **Fast pass over a big subnet** | `sudo python3 netscan.py 10.0.0.0/16 --full --top 20 --rate 2000` |
+| **Scan a client's network**, locked-down report | `sudo python3 netscan.py --full --top 1000 --client "Name" --out client.txt` |
+
+### The 4 flags that decide how much it does
+
+Almost every scan is built from these. Everything else is tuning or output.
+
+1. **`--full`** — the master switch. Without it you only get a list of live
+   devices. **With it** you get ports, service versions, OS detection, NSE
+   scripts and the security audit. *If in doubt, use `--full`.*
+2. **`--top N` / `--ports SPEC`** — *how many ports.* Default is the top 100 TCP
+   ports. `--top 1000` reaches IoT/databases; `--ports 1-65535` checks all of
+   them (slower); `--ports T:22,U:53,U:161` adds UDP.
+3. **`--cve`** — *check versions against the online CVE database.* Leaves your
+   network (sends service/version strings to vulners.com).
+4. **`--check-defaults` / `--check-defaults-all`** — *try default passwords.*
+   The first is web-UIs-only and safe; the second (⚠️ intrusive) also tries
+   SSH/Telnet/FTP/SNMP/databases and can lock accounts.
+
+`--cve`, `--check-defaults` and `--check-defaults-all` are **opt-in** and all
+require `--full`. See *Deeper security checks* for the details.
+
+---
+
 ## What the output looks like
 
 While nmap runs, a progress bar shows the current phase, percentage, time left
@@ -86,34 +125,24 @@ from nmap's safe `*-vuln-*` scripts.
 
 ---
 
-## Common tasks
+## More examples
+
+(The most common commands are in the *Cheat sheet* above — these cover the rest.)
 
 ```bash
-# Quick look without sudo (works, but no MACs or OS guesses)
-python3 netscan.py
-
-# Scan a specific network / host / range (several at once is fine)
+# Pick what to scan: a network, a single host, a range, or several at once
 sudo python3 netscan.py 192.168.1.0/24
 sudo python3 netscan.py 192.168.1.50
 sudo python3 netscan.py 192.168.1.1-50
 sudo python3 netscan.py 192.168.1.0/24 10.10.0.0/24 --full
 
-# Only one interface
+# Limit to one interface
 sudo python3 netscan.py --iface eth0 --full
 
-# Scan more ports (reaches services like MQTT, Redis, databases)
-sudo python3 netscan.py --full --top 1000
-
-# Deep-dive one host: all 65535 TCP ports
-sudo python3 netscan.py 192.168.1.50 --full --ports 1-65535 --rate 500
-
-# Faster sweep of a big subnet
-sudo python3 netscan.py 10.0.0.0/16 --full --top 20 --rate 2000
-
-# Include some UDP ports (DNS, SNMP)
+# Include some UDP ports (DNS, SNMP) alongside TCP
 sudo python3 netscan.py 192.168.1.1 --full --ports T:22,80,443,U:53,U:161
 
-# Run only specific NSE scripts
+# Run only specific NSE scripts instead of the default set
 sudo python3 netscan.py --iface wlan0 --full --scripts smb-os-discovery,upnp-info
 
 # IPv6 (not auto-detected; give addresses explicitly)
@@ -154,6 +183,30 @@ sudo python3 netscan.py --full --check-defaults
 Runs nmap's `http-default-accounts`: tries **known vendor default logins**
 (admin/admin, etc.) against web admin pages, one request each. It is **not** a
 brute-force and won't lock accounts on typical gear. A hit is a CRITICAL finding.
+
+This covers **web admin UIs only** — it does not test SSH, Telnet, FTP, SNMP or
+databases. For those, see `--check-defaults-all` below.
+
+### `--check-defaults-all` — broad default-login check (INTRUSIVE)
+
+```bash
+sudo python3 netscan.py --full --check-defaults-all
+```
+
+Everything `--check-defaults` does, **plus** nmap's `*-brute` scripts against
+SSH, Telnet, FTP, SNMP and common databases (MySQL, MS-SQL, PostgreSQL, Oracle),
+as well as VNC, rsync and rlogin. These try nmap's built-in list of
+**default/common credentials**.
+
+> ⚠️ **This is intrusive.** It makes many real login attempts, shows up in the
+> target's logs, and **can lock accounts out**. To keep it bounded it stops at
+> the first valid login per service and retries once (`brute.firstonly`,
+> `brute.retries=1`), but you should still only run it against networks you are
+> **authorised** to test. The script prints a warning before it starts.
+
+Scripts that aren't installed on your machine are skipped with a notice rather
+than failing the scan. Any working login is reported as a CRITICAL finding
+naming the service and the account found (e.g. `root:toor`).
 
 ---
 
@@ -239,6 +292,7 @@ freely unless a row says otherwise. `python3 netscan.py -h` prints the same list
 | `--no-audit` | Skip the security checks and findings, e.g. on fragile equipment. |
 | `--cve` | Look up known CVEs online. **Sends service names and versions to vulners.com.** See *Deeper security checks*. |
 | `--check-defaults` | Try known vendor **default logins** on web admin pages. Only with permission. See *Deeper security checks*. |
+| `--check-defaults-all` | **Intrusive.** Also try default/common logins against SSH, Telnet, FTP, SNMP and databases. Can lock accounts; only with authorisation. Implies `--check-defaults`. |
 | `--fail-on LEVEL` | Exit with code `2` if any finding is at or above `critical`, `high`, `medium` or `low`. For cron/CI. |
 
 ### Device details (enrichment)
@@ -308,7 +362,9 @@ freely unless a row says otherwise. `python3 netscan.py -h` prints the same list
   versions, and safe read-only scripts.
 - **Only scanned ports are judged.** The default is the top 100 TCP ports; use
   `--top 1000` or `--ports` to look wider. A closed/filtered port is invisible here.
-- **No password testing** beyond the opt-in `--check-defaults` default-login check.
+- **No password testing** unless you opt in: `--check-defaults` (web UIs, one
+  request each) or `--check-defaults-all` (intrusive login attempts against
+  SSH/Telnet/FTP/SNMP/databases). Neither runs by default.
 - **`--cve` matches version strings**, which back-ported fixes can make look
   worse than reality — verify before acting.
 - The TLS cipher check (`ssl-enum-ciphers`) opens many connections; nmap labels it

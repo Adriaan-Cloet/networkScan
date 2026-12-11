@@ -375,6 +375,34 @@ AUDIT_SCRIPTS = [
 ]
 
 
+# INTRUSIVE: these nmap *-brute scripts actually attempt to log in with nmap's
+# built-in list of default/common credentials. They make many login attempts,
+# are noisy in logs, and can lock accounts. Only run with --check-defaults-all,
+# and only against networks you are authorised to test. Scripts not installed
+# on this host are filtered out before nmap runs (see filter_installed).
+CRED_SCRIPTS = [
+    "ftp-brute", "ssh-brute", "telnet-brute", "snmp-brute",
+    "mysql-brute", "ms-sql-brute", "pgsql-brute", "oracle-brute",
+    "vnc-brute", "rsync-brute", "rlogin-brute",
+]
+
+
+def filter_installed(scripts: list) -> tuple:
+    """Split scripts into (present, missing) against the installed NSE set.
+
+    If the scripts directory can't be located we can't verify, so everything is
+    treated as present (nmap itself will complain if a name is wrong) - this
+    matches pick_scripts' behaviour and never silently drops a script.
+    """
+    sdir = nmap_scripts_dir()
+    if not sdir:
+        return list(scripts), []
+    have = {os.path.splitext(f)[0] for f in os.listdir(sdir) if f.endswith(".nse")}
+    present = [s for s in scripts if s in have]
+    missing = [s for s in scripts if s not in have]
+    return present, missing
+
+
 def max_severity(devices: list) -> str | None:
     """The single worst finding severity across all devices, or None if clean."""
     present = {f.severity for d in devices for f in d.findings}
@@ -468,14 +496,29 @@ def run_nmap(nmap: str, targets: list, args, is_root: bool, xml_path: str) -> No
         elif not args.no_osdetect:
             warn("OS detection (-O) needs root - skipped. Re-run with sudo for OS guesses.")
         scripts = pick_scripts(args.scripts, not args.no_audit)
+        extra = []
         if args.check_defaults and "http-default-accounts" not in scripts:
-            scripts.append("http-default-accounts")   # tries known vendor default logins
+            extra.append("http-default-accounts")      # tries known vendor default logins
+        if args.check_defaults_all:
+            extra += [s for s in CRED_SCRIPTS if s not in scripts]  # INTRUSIVE brute logins
         if args.cve and "vulners" not in scripts:
-            scripts.append("vulners")                  # CVE lookup against vulners.com (online)
+            extra.append("vulners")                    # CVE lookup against vulners.com (online)
+        present, missing = filter_installed(extra)
+        if missing:
+            warn("these requested scripts are not installed and were skipped: "
+                 + ", ".join(sorted(missing)))
+        scripts += present
         if scripts:
             cmd += ["--script", ",".join(scripts)]
+        script_args = []
         if args.cve:
-            cmd += ["--script-args", "mincvss=4.0"]
+            script_args.append("mincvss=4.0")
+        if args.check_defaults_all:
+            # stop at the first valid login per service and cap the attempts, so
+            # the scan stays bounded and is less likely to lock accounts out.
+            script_args += ["brute.firstonly=true", "brute.retries=1"]
+        if script_args:
+            cmd += ["--script-args", ",".join(script_args)]
     else:
         cmd.append("-sn")                                  # ping/host discovery only
 
@@ -932,6 +975,16 @@ def audit_device(d) -> list:
             add("CRITICAL", where, f"Default login still works ({vendor}): anyone on the network can log in.",
                 "Change the admin password now.")
 
+        # --check-defaults-all: any nmap *-brute script that found a working login
+        for sname, sout in scripts.items():
+            if sname.endswith("-brute") and re.search(r"valid credentials", sout, re.I):
+                svc = sname[:-len("-brute")].upper()
+                accts = sorted(set(re.findall(r"(\S+:\S*)\s*-\s*Valid credentials", sout, re.I)))
+                who = ", ".join(accts) or "a default/common account"
+                add("CRITICAL", where,
+                    f"Default or weak {svc} login works ({who}): anyone on the network can log in.",
+                    "Change the password now (and disable the account if it is not needed).")
+
         vulners = scripts.get("vulners", "")
         if vulners:
             cves = re.findall(r"\b([A-Z]+-\d{3,}[\w-]*)\s+(\d+\.\d+)", vulners)
@@ -984,7 +1037,12 @@ def render_security_overview(devices: list, meta: dict) -> list:
         out.append(f" {severity_text(d.findings[0].severity)}  {d.ip:<15}  {trunc(name, 32)}  "
                    f"{len(d.findings)} finding(s)")
     note = " Based only on the ports scanned."
-    note += "" if meta.get("check_defaults") else " No passwords were tried."
+    if meta.get("check_defaults_all"):
+        note += " Default/common logins were attempted against SSH/Telnet/FTP/SNMP/databases and web UIs."
+    elif meta.get("check_defaults"):
+        note += " Default logins were tried on web admin UIs only."
+    else:
+        note += " No passwords were tried."
     note += " CVEs checked online via vulners." if meta.get("cve") else " No CVE-database lookup was done."
     out.append(dim(note))
     out.append(dim(" A device with no findings is not proven safe."))
@@ -1241,6 +1299,8 @@ def check_args(args, targets: list, is_root: bool) -> None:
     args.ipv6 = any(v6)
     if args.full and args.ports and "U:" in args.ports and not is_root:
         die("UDP scanning (U: ports) needs sudo")
+    if args.check_defaults_all:
+        args.check_defaults = True                 # the broad mode includes the web-UI check
     if (args.cve or args.check_defaults) and not args.full:
         die("--cve and --check-defaults need --full (they run during the port/service scan)")
 
@@ -1264,6 +1324,10 @@ def parse_args():
                    help="with --full: look up CVEs online (nmap vulners). Sends service names/versions to vulners.com")
     p.add_argument("--check-defaults", action="store_true",
                    help="with --full: try known vendor DEFAULT logins on web admin UIs (one request each, no brute force)")
+    p.add_argument("--check-defaults-all", action="store_true",
+                   help="with --full: INTRUSIVE. Also try default/common logins against SSH, Telnet, FTP, "
+                        "SNMP and databases (nmap *-brute). Makes many login attempts and can lock accounts; "
+                        "only use with authorisation. Implies --check-defaults.")
     p.add_argument("--full-output", action="store_true",
                    help="print the long per-device detail on screen (default screen output is the brief findings view)")
     p.add_argument("--fail-on", choices=["critical", "high", "medium", "low"],
@@ -1325,6 +1389,10 @@ def main():
              "     OS detection will be missing.  Re-run with sudo for the full picture.")
     if args.cve:
         warn("--cve sends detected service names and versions to vulners.com over the internet.")
+    if args.check_defaults_all:
+        warn("--check-defaults-all is INTRUSIVE: it attempts default/common logins against SSH, Telnet,\n"
+             "     FTP, SNMP and databases. This can lock accounts and is logged. Only run it against\n"
+             "     networks you are authorised to test.")
 
     print(f"{bold('[i]')} scanning: {', '.join(targets)}"
           f"  ({'full: ports+services+OS' if args.full else 'quick: host discovery'})", file=sys.stderr)
@@ -1367,6 +1435,7 @@ def main():
         "client": args.client or "",
         "cve": args.cve,
         "check_defaults": args.check_defaults,
+        "check_defaults_all": args.check_defaults_all,
     }
 
     full_report = render(devices, meta, brief=False)

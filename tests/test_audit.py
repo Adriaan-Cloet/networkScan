@@ -137,6 +137,25 @@ def test_default_credentials_is_critical():
     assert any(sev == "CRITICAL" and "Default login" in issue for sev, issue in issues(d))
 
 
+def test_brute_default_credentials_is_critical():
+    out = ("Accounts: \n    root:toor - Valid credentials\n"
+           "  Statistics: Performed 120 guesses in 5 seconds")
+    d = ns.Device(ip="x", ports=[ns.Port(
+        "tcp", "22", "open", "ssh", method="probed",
+        scripts=[("ssh-brute", out)])])
+    found = issues(d)
+    assert any(sev == "CRITICAL" and "SSH login works" in issue and "root:toor" in issue
+               for sev, issue in found)
+
+
+def test_brute_script_without_valid_credentials_is_quiet():
+    # a brute script that found nothing must not raise a credential finding
+    d = ns.Device(ip="x", ports=[ns.Port(
+        "tcp", "3306", "open", "mysql", method="probed",
+        scripts=[("mysql-brute", "No valid accounts found")])])
+    assert not any("login works" in issue for _, issue in issues(d))
+
+
 def test_clean_host_has_no_findings():
     d = ns.Device(ip="x", ports=[ns.Port(
         "tcp", "22", "open", "ssh", product="OpenSSH", version="10.0p2")])
