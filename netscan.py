@@ -403,6 +403,50 @@ def pick_scripts(requested: str | None, audit: bool = True) -> list:
     return [s for s in wanted if s in have]
 
 
+PROGRESS_RE = re.compile(r"^(.+?) Timing: About ([\d.]+)% done(?:; ETC: \S+ \((\S+) remaining\))?")
+STATS_RE = re.compile(r"^Stats: (\S+) elapsed; (\d+) hosts completed \((\d+) up\)")
+
+
+def run_with_progress(cmd: list) -> subprocess.CompletedProcess:
+    """Run nmap and draw a one-line progress bar on stderr from its --stats-every output."""
+    width = shutil.get_terminal_size((100, 20)).columns - 1
+    state = {"elapsed": "0:00:00", "done": "0", "up": "0", "phase": "starting", "pct": 0.0, "left": ""}
+
+    def draw():
+        bar = "#" * int(state["pct"] / 5)
+        left = f"{state['left']} left" if state["left"] else ""
+        main = f"  {state['phase'][:28]:<28} [{bar:<20}] {state['pct']:5.1f}%  {left:<14}"
+        info = f"  elapsed {state['elapsed']}, {state['done']} hosts done ({state['up']} up)"
+        main = main[:width]
+        info = info[:max(0, width - len(main))]
+        sys.stderr.write("\r" + main + dim(info) + "\033[K")
+        sys.stderr.flush()
+
+    # stderr goes to a file, not a pipe: an unread pipe could fill up and stall nmap
+    with tempfile.TemporaryFile(mode="w+") as err:
+        proc = subprocess.Popen(cmd + ["--stats-every", "2s"], stdout=subprocess.PIPE,
+                                stderr=err, text=True, bufsize=1)
+        try:
+            draw()
+            for raw in proc.stdout:
+                line = raw.strip()
+                m = STATS_RE.match(line)
+                if m:
+                    state["elapsed"], state["done"], state["up"] = m.groups()
+                    draw()
+                    continue
+                m = PROGRESS_RE.match(line)
+                if m:
+                    state["phase"], state["pct"], state["left"] = m.group(1), float(m.group(2)), m.group(3) or ""
+                    draw()
+            proc.wait()
+        finally:
+            sys.stderr.write("\r\033[K")                    # clear the progress line
+            sys.stderr.flush()
+        err.seek(0)
+        return subprocess.CompletedProcess(cmd, proc.returncode, "", err.read())
+
+
 def run_nmap(nmap: str, targets: list, args, is_root: bool, xml_path: str) -> None:
     cmd = [nmap, "-oX", xml_path, f"-T{args.timing}"]
     if args.ipv6:
@@ -457,6 +501,8 @@ def run_nmap(nmap: str, targets: list, args, is_root: bool, xml_path: str) -> No
         proc = subprocess.run(cmd)
         if proc.returncode != 0 and not os.path.exists(xml_path):
             die(f"nmap failed (exit {proc.returncode})")
+    elif sys.stderr.isatty() and not args.no_progress and os.environ.get("TERM") != "dumb":
+        proc = run_with_progress(cmd)
     else:
         with open(os.devnull, "wb") as devnull:
             proc = subprocess.run(cmd, stdout=devnull, stderr=subprocess.PIPE, text=True)
@@ -1237,6 +1283,8 @@ def parse_args():
     p.add_argument("--csv", metavar="FILE", help="also dump a spreadsheet friendly CSV")
     p.add_argument("--out", metavar="FILE", help="also write the plain text report to a file")
     p.add_argument("-v", "--verbose", action="store_true", help="show nmap's own output while scanning")
+    p.add_argument("--no-progress", action="store_true",
+                   help="no progress bar while scanning (it is only shown on a terminal anyway)")
     p.add_argument("--no-color", action="store_true", help="disable colours")
     return p.parse_args()
 

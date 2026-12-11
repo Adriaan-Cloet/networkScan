@@ -35,15 +35,31 @@ MAC addresses and OS detection.
 
 ## What the output looks like
 
-By default the screen shows a **brief** view, three parts:
+While nmap runs, a progress bar shows the current phase, percentage, time left
+and hosts done:
+
+```
+  Service scan                 [#############       ]  66.7%  0:00:04 left    elapsed 0:00:07, 0 hosts done (1 up)
+```
+
+A `--full` scan goes through several phases (ping, port scan, service scan, OS
+detection, scripts), and the bar restarts for each one. It only appears in a
+terminal; use `--no-progress` to hide it or `-v` to see nmap's raw output instead.
+
+When the scan is done, the screen shows a **brief** view by default, in three parts:
 
 1. **SUMMARY** — one row per device (IP, MAC, vendor, OS guess, open-port count).
 2. **SECURITY OVERVIEW** — devices that have findings, worst first, with counts
    of CRITICAL / HIGH / MEDIUM / LOW.
 3. **SECURITY FINDINGS BY DEVICE** — each problem and a one-line fix.
 
-The long per-device detail (every port, service version, TLS cert, raw script
-output) is **not** shown on screen by default. To see it:
+The long per-device detail is **not** shown on screen by default. Per device it
+has: IP(s), MAC + vendor, IPv6 addresses from the neighbour cache, hostnames (and
+*where* each name came from), nmap state/reason, a TTL-based OS family hint, nmap's
+OS match with confidence, open ports with service/product/version, NSE script
+output (SMB domain, UPnP model, SSH host keys, TLS cert…), TCP latency, and a
+plain-English "looks like" guess (router / printer / NAS / Windows RDP / MQTT /
+camera…). To see it:
 
 - `--full-output` — print the full detail on screen, or
 - `--out report.txt` — the file **always** contains the full detail, even while
@@ -73,10 +89,14 @@ from nmap's safe `*-vuln-*` scripts.
 ## Common tasks
 
 ```bash
-# Scan a specific network / host / range
+# Quick look without sudo (works, but no MACs or OS guesses)
+python3 netscan.py
+
+# Scan a specific network / host / range (several at once is fine)
 sudo python3 netscan.py 192.168.1.0/24
 sudo python3 netscan.py 192.168.1.50
 sudo python3 netscan.py 192.168.1.1-50
+sudo python3 netscan.py 192.168.1.0/24 10.10.0.0/24 --full
 
 # Only one interface
 sudo python3 netscan.py --iface eth0 --full
@@ -86,6 +106,18 @@ sudo python3 netscan.py --full --top 1000
 
 # Deep-dive one host: all 65535 TCP ports
 sudo python3 netscan.py 192.168.1.50 --full --ports 1-65535 --rate 500
+
+# Faster sweep of a big subnet
+sudo python3 netscan.py 10.0.0.0/16 --full --top 20 --rate 2000
+
+# Include some UDP ports (DNS, SNMP)
+sudo python3 netscan.py 192.168.1.1 --full --ports T:22,80,443,U:53,U:161
+
+# Run only specific NSE scripts
+sudo python3 netscan.py --iface wlan0 --full --scripts smb-os-discovery,upnp-info
+
+# IPv6 (not auto-detected; give addresses explicitly)
+sudo python3 netscan.py fe80::1%eth0 --full
 
 # Quiet down on fragile equipment (skips the security checks)
 sudo python3 netscan.py --full --no-audit
@@ -176,30 +208,96 @@ python3 -m pytest        # from the project root
 
 ## Options reference
 
+Every option the script accepts, grouped by purpose. Options can be combined
+freely unless a row says otherwise. `python3 netscan.py -h` prints the same list.
+
+### What to scan
+
 | Option | What it does |
 |--------|--------------|
-| `--full` | Port scan + service/version + OS detection + NSE scripts + security audit. |
-| `--top N` | With `--full`: scan the N most common TCP ports (default 100). |
-| `--ports SPEC` | Explicit nmap port spec, e.g. `22,80,443,1-1024` or `T:22,U:53,U:161`. |
-| `--no-audit` | With `--full`: skip the security checks entirely. |
-| `--cve` | With `--full`: online CVE lookup via vulners.com. |
-| `--check-defaults` | With `--full`: try known default logins on web UIs. |
-| `--full-output` | Print the long per-device detail on screen (default is brief). |
-| `--fail-on LEVEL` | Exit with code 2 if any finding is at/above `critical\|high\|medium\|low` (for cron/CI). |
-| `--client NAME` | Label the report and restrict output files to your user only. |
-| `--iface IF` | Only networks on this interface (repeatable). |
-| `--exclude IP/CIDR` | Never scan or report this (repeatable). |
-| `--no-osdetect` | Skip OS detection. |
-| `--no-dns` / `--no-arp` | Skip extra DNS / ARP-cache enrichment. |
-| `--no-ping` | Treat every host as up (`-Pn`). |
-| `--scripts LIST` | Override the NSE script list (`none` to disable). |
-| `--timing 0-5` | nmap timing template (default 4). |
-| `--rate N` | nmap `--min-rate`. |
-| `--host-timeout T` | nmap `--host-timeout`, e.g. `30m`. |
-| `--out` / `--csv` / `--json` | Write report files (see above). |
-| `--full-output` / `-v` / `--no-color` | Screen detail / nmap's own output / no colours. |
+| `TARGET ...` | What to scan: a network (`192.168.1.0/24`), an IP (`192.168.1.50`), a range (`192.168.1.1-50`) or a hostname. Give several separated by spaces. **Default:** every IPv4 network this machine is connected to. IPv4 and IPv6 targets need separate runs. |
+| `--iface IF` | Only auto-detect networks on this interface, e.g. `wlan0` (repeatable). With sudo and one interface, nmap is also forced to use it. Docker/libvirt interfaces are skipped unless you name them here. |
+| `--exclude IP/CIDR` | Never scan or report this host or network (repeatable). |
 
-Run `python3 netscan.py -h` for the complete list.
+### How deep to scan
+
+| Option | What it does |
+|--------|--------------|
+| *(none)* | Quick scan: host discovery only (which devices are up), no ports. |
+| `--full` | Port scan + service/version detection + OS detection + NSE scripts + security audit. Slower. |
+| `--top N` | With `--full`: scan the N most common TCP ports. **Default 100.** Use `1000` to reach MQTT, Redis, databases. |
+| `--ports SPEC` | With `--full`: exact ports instead of `--top`, e.g. `22,80,443`, `1-65535` or `T:22,U:53,U:161`. `U:` (UDP) **needs sudo**. |
+| `--no-osdetect` | Skip OS detection. (Without sudo it is skipped anyway.) |
+| `--scripts LIST` | Replace the default NSE script list with your own, comma-separated. `none` runs no scripts. Fewer scripts means fewer findings. |
+| `--traceroute` | Also trace the route to each host. **Needs sudo.** |
+
+### Security checks (all need `--full`)
+
+| Option | What it does |
+|--------|--------------|
+| *(default)* | The security audit runs automatically with `--full`. |
+| `--no-audit` | Skip the security checks and findings, e.g. on fragile equipment. |
+| `--cve` | Look up known CVEs online. **Sends service names and versions to vulners.com.** See *Deeper security checks*. |
+| `--check-defaults` | Try known vendor **default logins** on web admin pages. Only with permission. See *Deeper security checks*. |
+| `--fail-on LEVEL` | Exit with code `2` if any finding is at or above `critical`, `high`, `medium` or `low`. For cron/CI. |
+
+### Device details (enrichment)
+
+| Option | What it does |
+|--------|--------------|
+| `--no-dns` | Skip reverse/forward DNS lookups for hostnames. `/etc/hosts` is still used. |
+| `--no-arp` | Don't read the local ARP/neighbour cache. Also stops adding devices that are only in that cache. |
+| `--oui FILE` | Extra MAC-vendor file to recognise device makers (repeatable). Its entries win over the built-in ones. |
+
+### nmap tuning
+
+| Option | What it does |
+|--------|--------------|
+| `--timing 0-5` | nmap timing template, slowest (`0`) to fastest (`5`). **Default 4.** Lower is gentler on the network. |
+| `--rate N` | Send at least N packets per second (nmap `--min-rate`), e.g. `1000`. |
+| `--host-timeout T` | Give up on a host after this long, e.g. `30m`. |
+| `--no-ping` | Treat every address as up and scan it anyway (nmap `-Pn`). Use when devices don't answer pings. Much slower on big ranges. |
+
+### Report files
+
+| Option | What it does |
+|--------|--------------|
+| `--out FILE` | Plain-text report, always with full per-device detail. |
+| `--csv FILE` | One row per device, including a `findings` column. Opens in a spreadsheet. |
+| `--json FILE` | Machine-readable, with a structured `findings` list per device. |
+| `--client NAME` | Put the client's name in the report header and make the report files readable by you only. |
+
+### Screen output
+
+| Option | What it does |
+|--------|--------------|
+| `--full-output` | Show the long per-device detail on screen (default is the brief view). |
+| `--no-progress` | Hide the progress bar shown while nmap runs. |
+| `-v`, `--verbose` | Show nmap's own output instead of the progress bar. |
+| `--no-color` | No colours. Setting the `NO_COLOR` environment variable does the same. |
+| `-h`, `--help` | Print the list of options and exit. |
+
+---
+
+## Notes & gotchas
+
+- **sudo matters.** As root, nmap can do an ARP scan, a SYN scan and OS detection
+  (`-O`): that's where MAC addresses and OS guesses come from. Without root it
+  still works, but only sees what a TCP `connect()` can.
+- **Only IPv4 is auto-detected.** Pass IPv6 addresses explicitly. A whole /64 is
+  too large to sweep, and IPv4 and IPv6 need separate runs.
+- **UDP is only scanned when you ask for it**, with `U:` ports in `--ports`.
+- **Docker/libvirt interfaces** (`docker0`, `br-*`, `virbr*`, `veth*`, …) are
+  skipped during auto-detection to keep the report clean. Name one with `--iface`
+  to scan it.
+- **VMs, containers and firewalls:** inside a VM or LXC container you only see
+  what that namespace can reach. A host with `ufw` enabled is still *seen*, but
+  many of its ports show as `filtered`.
+- **Timing:** a quick scan of a /24 takes seconds. `--full` on a /24 (100 ports +
+  version + OS detection) can take a few minutes. Use `--top 20` for a fast pass,
+  `--top 1000` for a thorough one.
+- **Linux only:** the script reads network info with `ip` (iproute2), which
+  doesn't exist on macOS or Windows.
 
 ---
 
